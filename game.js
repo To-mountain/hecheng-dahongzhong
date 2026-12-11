@@ -6,18 +6,21 @@
 (() => {
   'use strict';
 
-  const { Engine, Bodies, Composite, Events, Body } = Matter;
+  const { Engine, Bodies, Composite, Events, Body, Sleeping } = Matter;
 
   /* ---------------- 基础配置 ---------------- */
   const W = 600;
   const H = 840;
   const WALL = 80;
+  const WALL_INSET = 3; // 给接触求解留出余量，避免静止球反复触发越界修正。
   const DANGER_Y = 198;      // 危险线
   const SPAWN_Y = 100;       // 投放高度
   const MAX_LEVEL = 10;
   const DROP_POOL = 5;       // 只会随机投放前 5 级
   const STEP = 1000 / 60;
   const TAU = Math.PI * 2;
+  const BALANCE_SLOPE = Math.tan(6 * Math.PI / 180);
+  const ROLL_NUDGE = 0.9; // 每个物理步的水平速度增量
 
   const LEVELS = [
     { file: 'assets/lv01.png', name: '叔叔',   r: 32,  color: '#79c7e3', score: 0 },
@@ -194,6 +197,7 @@
   let dropReadyAt = 0;
 
   const balls = new Set();
+  const nudgedPairs = new WeakSet();
   let pendingMerges = [];
   let particles = [];
   let rings = [];
@@ -214,6 +218,15 @@
 
   function clampPreview(x, radius = LEVELS[currentLevel - 1].r) {
     return clamp(x, radius + 8, W - radius - 8);
+  }
+
+  function dropBlocked(x, radius) {
+    for (const body of balls) {
+      const dx = body.position.x - x;
+      const dy = body.position.y - SPAWN_Y;
+      if (dx * dx + dy * dy < (radius + body.circleRadius) ** 2) return true;
+    }
+    return false;
   }
 
   function randomDropLevel() {
@@ -260,7 +273,7 @@
       positionIterations: 10,
       velocityIterations: 8,
       constraintIterations: 2,
-      enableSleeping: false,
+      enableSleeping: true,
     });
     engine.gravity.y = 1.35;
     world = engine.world;
@@ -274,16 +287,28 @@
     };
 
     Composite.add(world, [
-      Bodies.rectangle(-WALL / 2, H / 2, WALL, H + 600, wallOpts),
-      Bodies.rectangle(W + WALL / 2, H / 2, WALL, H + 600, wallOpts),
-      Bodies.rectangle(W / 2, H + WALL / 2, W + WALL * 2, WALL, wallOpts),
+      Bodies.rectangle(WALL_INSET - WALL / 2, H / 2, WALL, H + 600, wallOpts),
+      Bodies.rectangle(W - WALL_INSET + WALL / 2, H / 2, WALL, H + 600, wallOpts),
+      Bodies.rectangle(W / 2, H - WALL_INSET + WALL / 2, W + WALL * 2, WALL, wallOpts),
     ]);
 
     Events.on(engine, 'collisionStart', onCollisionStart);
+    Events.on(engine, 'collisionEnd', ({ pairs }) => {
+      for (const { bodyA, bodyB } of pairs) {
+        if (!bodyA.plugin.isBall || !bodyB.plugin.isBall) continue;
+        const upper = bodyA.position.y < bodyB.position.y ? bodyA : bodyB;
+        if (upper.isSleeping) Sleeping.set(upper, false);
+      }
+    });
+    Events.on(engine, 'afterUpdate', () => {
+      nudgeBalancedBalls();
+      processMerges();
+      containBalls();
+    });
   }
 
   /* ---------------- 物理与合成 ---------------- */
-  function createBall(x, y, level, isMerge) {
+  function createBall(x, y, level, angle = 0) {
     const cfg = LEVELS[level - 1];
     const body = Bodies.circle(x, y, cfg.r, {
       restitution: 0.14,
@@ -295,21 +320,18 @@
       label: 'ball',
     }, 32);
 
+    Body.setAngle(body, angle);
     body.plugin = {
       isBall: true,
       level,
       bornAt: performance.now(),
       merging: false,
-      wobble: Math.random() * TAU,
+      previous: { x, y, angle },
     };
 
     Composite.add(world, body);
     balls.add(body);
 
-    if (isMerge) {
-      // 合成出的新头像轻轻弹一下，手感更活泼
-      Body.setVelocity(body, { x: 0, y: -1.3 });
-    }
     return body;
   }
 
@@ -330,6 +352,63 @@
     }
   }
 
+  function nudgeBalancedBalls() {
+    // 有第二个接触点（另一颗球或墙）时，保留稳定支撑。
+    const singleContact = new Map();
+    for (const pair of engine.pairs.list) {
+      if (!pair.isActive) continue;
+      for (const body of [pair.bodyA, pair.bodyB]) {
+        if (balls.has(body)) singleContact.set(body, singleContact.has(body) ? null : pair);
+      }
+    }
+
+    for (const [upper, pair] of singleContact) {
+      if (!pair || upper.isSleeping || nudgedPairs.has(pair)) continue;
+      const lower = pair.bodyA === upper ? pair.bodyB : pair.bodyA;
+      if (!balls.has(lower) || upper.plugin.merging || lower.plugin.merging) continue;
+      const dx = upper.position.x - lower.position.x;
+      const dy = lower.position.y - upper.position.y;
+      if (dy <= 0 || Math.abs(dx) > dy * BALANCE_SLOPE) continue;
+      if (Math.hypot(upper.velocity.x - lower.velocity.x, upper.velocity.y - lower.velocity.y) > 1
+          || Math.abs(lower.position.y - lower.plugin.previous.y) > 1) continue;
+
+      const clearance = upper.circleRadius + 8;
+      let direction = Math.sign(dx);
+      if (upper.position.x < clearance) direction = 1;
+      else if (upper.position.x > W - clearance) direction = -1;
+      else if (Math.abs(dx) < 0.001) direction = Math.random() < 0.5 ? -1 : 1;
+      const push = direction * ROLL_NUDGE;
+      Sleeping.set(upper, false);
+      Body.setVelocity(upper, { x: upper.velocity.x + push, y: upper.velocity.y });
+      Body.setAngularVelocity(upper, upper.angularVelocity + push / upper.circleRadius);
+      nudgedPairs.add(pair);
+    }
+  }
+
+  function containBalls() {
+    for (const body of balls) {
+      const { x, y } = body.position;
+      const r = body.circleRadius;
+      const left = x < r - 1;
+      const right = x > W - r + 1;
+      const below = y > H - r + 1;
+      if (!left && !right && !below) continue;
+
+      const position = { x, y };
+      const velocity = { ...body.velocity };
+      if (left || right) {
+        position.x = left ? r : W - r;
+        velocity.x = left ? Math.max(0, velocity.x) : Math.min(0, velocity.x);
+      }
+      if (below) {
+        position.y = H - r;
+        velocity.y = Math.min(0, velocity.y);
+      }
+      Body.setPosition(body, position);
+      Body.setVelocity(body, velocity);
+    }
+  }
+
   function processMerges() {
     if (!pendingMerges.length) return;
 
@@ -343,6 +422,9 @@
       const x = (a.position.x + b.position.x) / 2;
       const y = (a.position.y + b.position.y) / 2;
 
+      // 清除旧球的休眠计数，移除支撑点时才能收到 collisionEnd。
+      Sleeping.set(a, false);
+      Sleeping.set(b, false);
       balls.delete(a);
       balls.delete(b);
       Composite.remove(world, a);
@@ -351,11 +433,16 @@
       const newLevel = level + 1;
       const cfg = LEVELS[newLevel - 1];
       const body = createBall(
-        clamp(x, cfg.r + 2, W - cfg.r - 2),
-        y,
+        clamp(x, cfg.r + WALL_INSET, W - cfg.r - WALL_INSET),
+        Math.min(y, H - cfg.r - WALL_INSET),
         newLevel,
-        true
+        Math.abs(a.angularVelocity) >= Math.abs(b.angularVelocity) ? a.angle : b.angle
       );
+      Body.setVelocity(body, {
+        x: (a.velocity.x + b.velocity.x) / 2,
+        y: (a.velocity.y + b.velocity.y) / 2,
+      });
+      Body.setAngularVelocity(body, (a.angularVelocity + b.angularVelocity) / 2);
 
       addScore(cfg.score);
       burst(x, y, cfg.color, 10 + newLevel * 2);
@@ -374,7 +461,6 @@
         size: 20 + Math.min(newLevel, 8),
       });
       AudioFX.merge(newLevel);
-      shake = Math.max(shake, Math.min(15, 3 + newLevel * 1.2));
 
       if (newLevel === 9) celebrateNine();
       if (newLevel === MAX_LEVEL && !winShown) winGame(body);
@@ -432,6 +518,7 @@
   function clearField() {
     for (const body of balls) Composite.remove(world, body);
     balls.clear();
+    Engine.clear(engine);
     pendingMerges = [];
   }
 
@@ -450,7 +537,8 @@
     const cfg = LEVELS[currentLevel - 1];
     const x = clampPreview(worldX, cfg.r);
 
-    createBall(x, SPAWN_Y, currentLevel, false);
+    if (dropBlocked(x, cfg.r)) return;
+    createBall(x, SPAWN_Y, currentLevel);
     AudioFX.drop();
     rings.push({ x, y: SPAWN_Y, r: cfg.r * 0.6, maxR: cfg.r * 1.5, life: 0.8, color: cfg.color });
 
@@ -520,6 +608,7 @@
   function continueAfterWin() {
     winOverlay.classList.add('hidden');
     if (state === 'paused') {
+      rememberBallPoses();
       state = 'playing';
       accumulator = 0;
     }
@@ -717,6 +806,15 @@
   }
 
   /* ---------------- 主循环 ---------------- */
+  function rememberBallPoses() {
+    for (const body of balls) {
+      const previous = body.plugin.previous;
+      previous.x = body.position.x;
+      previous.y = body.position.y;
+      previous.angle = body.angle;
+    }
+  }
+
   function loop(t) {
     requestAnimationFrame(loop);
 
@@ -729,14 +827,14 @@
       accumulator += dt;
       let steps = 0;
       while (accumulator >= STEP && steps < 5) {
+        rememberBallPoses();
         Engine.update(engine, STEP);
-        processMerges();
         accumulator -= STEP;
         steps++;
         if (state === 'playing') updateDanger(STEP);
         if (state !== 'playing') break;
       }
-      if (steps >= 5) accumulator = 0;
+      if (steps >= 5) accumulator %= STEP;
     } else {
       accumulator = 0;
     }
@@ -862,27 +960,31 @@
     ctx.stroke();
     ctx.restore();
 
-    const bob = Math.sin(t / 430) * 3;
-    drawBallImage(x, SPAWN_Y + bob, cfg.r, currentLevel, t, false);
+    ctx.save();
+    if (dropBlocked(x, cfg.r)) ctx.globalAlpha = 0.35;
+    drawBallImage(x, SPAWN_Y, cfg.r, currentLevel, t);
+    ctx.restore();
   }
 
   function drawBalls(t) {
     const sorted = Array.from(balls).sort((a, b) => a.plugin.level - b.plugin.level);
+    const alpha = state === 'playing' ? accumulator / STEP : 1;
     for (const body of sorted) {
-      const level = body.plugin.level;
-      const tilt = clamp(body.velocity.x * 0.015, -0.09, 0.09)
-        + Math.sin(t / 800 + body.plugin.wobble) * 0.018;
-      drawBallImage(body.position.x, body.position.y, LEVELS[level - 1].r, level, t, true, tilt);
+      const previous = body.plugin.previous;
+      const x = previous.x + (body.position.x - previous.x) * alpha;
+      const y = previous.y + (body.position.y - previous.y) * alpha;
+      const angle = previous.angle + (body.angle - previous.angle) * alpha;
+      drawBallImage(x, y, body.circleRadius, body.plugin.level, t, angle);
     }
   }
 
-  function drawBallImage(x, y, r, level, t, physicsBody, tilt = 0) {
+  function drawBallImage(x, y, r, level, t, angle = 0) {
     const cfg = LEVELS[level - 1];
     const img = images[level - 1];
 
     ctx.save();
     ctx.translate(x, y);
-    if (tilt) ctx.rotate(tilt);
+    if (angle) ctx.rotate(angle);
 
     // 9、10 级的金色/红色光晕
     if (level >= 9) {
@@ -892,7 +994,7 @@
 
     // 等级色外圈
     ctx.beginPath();
-    ctx.arc(0, 0, r + 3, 0, TAU);
+    ctx.arc(0, 0, r, 0, TAU);
     ctx.fillStyle = cfg.color;
     ctx.fill();
 
@@ -901,7 +1003,7 @@
 
     // 图片裁剪为圆形
     ctx.beginPath();
-    ctx.arc(0, 0, r, 0, TAU);
+    ctx.arc(0, 0, r - 3, 0, TAU);
     ctx.clip();
 
     if (img) {
@@ -921,9 +1023,8 @@
     // 外描边
     ctx.save();
     ctx.translate(x, y);
-    if (tilt) ctx.rotate(tilt);
     ctx.beginPath();
-    ctx.arc(0, 0, r + 3, 0, TAU);
+    ctx.arc(0, 0, r - 0.75, 0, TAU);
     ctx.strokeStyle = 'rgba(255,255,255,.35)';
     ctx.lineWidth = 1.5;
     ctx.stroke();
@@ -989,13 +1090,13 @@
 
     window.__suikaDebug = {
       spawn(level, x = W / 2, y = 420) {
-        return createBall(x, y, level, false).plugin.level;
+        return createBall(x, y, level).plugin.level;
       },
       mergePair(level, x = W / 2, y = 420) {
         const r = LEVELS[level - 1].r;
         const gap = r - 10;
-        createBall(x - gap, y, level, false);
-        createBall(x + gap, y, level, false);
+        createBall(x - gap, y, level);
+        createBall(x + gap, y, level);
         return 'spawned pair lv' + level;
       },
       state() {
