@@ -16,7 +16,17 @@
     <header class="topbar">
       <div class="brand">
         <h1>合成<span class="brand-red">大红中</span></h1>
-        <p class="brand-sub">头像合成 · 对对碰</p>
+        <p class="brand-sub" id="combo" role="status">连击不限时</p>
+        <ol class="clear-track" aria-label="各连击档位对应的头像">
+          <li id="clear1"><img src="assets/lv01.png" alt="叔叔" />4 连</li>
+          <li id="clear2"><img src="assets/lv02.png" alt="米雪锦" />5 连</li>
+          <li id="clear3"><img src="assets/lv03.png" alt="丁真" />6 连</li>
+        </ol>
+        <button id="boxSkill" class="box-skill" type="button" hidden aria-pressed="false"
+                aria-keyshortcuts="W" title="王纸箱 · 每局一次，可与 1～5 级头像合成。按 W 选择或取消">
+          <span class="box-portrait"><img src="assets/wang-zhixiang.jpg" alt="" /></span>
+          <span>王纸箱 <small>×1</small><span id="boxHint">可合 1～5 级</span></span>
+        </button>
       </div>
 
       <div class="hud">
@@ -55,16 +65,22 @@
         <div class="game-wrap" id="gameWrap">
           <canvas id="game" aria-label="游戏区域：点击或拖动投放头像">你的浏览器不支持 Canvas。</canvas>
 
+          <div id="jokerEffect" class="joker-effect" role="status" hidden>
+            <div class="joker-card" aria-hidden="true">
+              <img src="assets/wang-zhixiang.jpg" alt="" />
+            </div>
+            <div class="joker-quote"><span>所谓<em>joker</em>，</span><span>就是意味着有</span><strong><b>无限</b>的可能性啊！</strong></div>
+          </div>
+
           <div id="banner9" class="banner9" role="status" aria-live="assertive">
             <div class="banner9-inner">恭喜你，合成了<span class="hl-gold">亮</span>好！</div>
           </div>
 
           <div id="startOverlay" class="overlay">
             <div class="panel">
-              <p class="kicker">同款玩法 · 全新头像</p>
               <h2 class="start-title">合成<span class="hl-red">大红中</span></h2>
-              <p class="start-desc">点击或拖动投放头像<br />两个相同头像碰到一起，就会合成升级</p>
-              <p class="start-tip">目标：一路合出传说中的「红中」</p>
+              <p class="start-desc">点击或拖动投放，相同头像合成<br />连续合成，最高可得 5 倍分数</p>
+              <p class="start-tip">压线时合成，危险计时归零</p>
               <button id="startBtn" class="btn btn-primary">开始游戏</button>
             </div>
           </div>
@@ -94,7 +110,7 @@
       </div>
     </main>
 
-    <footer class="foot">点击 / 拖动投放 · 相同头像碰撞合成 · 冲击大红中</footer>
+    <footer class="foot">连击不限时 · 每次合成都能重置危险计时</footer>
   </div>
 
   <script src="vendor/matter.min.js"></script>
